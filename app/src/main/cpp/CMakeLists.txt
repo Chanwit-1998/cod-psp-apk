@@ -5,6 +5,8 @@ add_library(codpsp SHARED
     native-lib.cpp
 )
 
+target_compile_options(codpsp PRIVATE -O3 -ffast-math)
+
 find_library(log-lib log)
 find_library(android-lib android)
 find_library(gles3-lib GLESv3)

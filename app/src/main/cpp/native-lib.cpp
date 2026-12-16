@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 #include "libretro.h"
 
 #define LOG_TAG "CodPspNative"
@@ -19,9 +20,6 @@ static void *g_core_handle = nullptr;
 
 static void (*p_retro_init)(void) = nullptr;
 static void (*p_retro_deinit)(void) = nullptr;
-static unsigned (*p_retro_api_version)(void) = nullptr;
-static void (*p_retro_get_system_info)(struct retro_system_info *) = nullptr;
-static void (*p_retro_get_system_av_info)(struct retro_system_av_info *) = nullptr;
 static void (*p_retro_set_environment)(retro_environment_t) = nullptr;
 static void (*p_retro_set_video_refresh)(retro_video_refresh_t) = nullptr;
 static void (*p_retro_set_audio_sample)(retro_audio_sample_t) = nullptr;
@@ -29,7 +27,6 @@ static void (*p_retro_set_audio_sample_batch)(retro_audio_sample_batch_t) = null
 static void (*p_retro_set_input_poll)(retro_input_poll_t) = nullptr;
 static void (*p_retro_set_input_state)(retro_input_state_t) = nullptr;
 static void (*p_retro_set_controller_port_device)(unsigned, unsigned) = nullptr;
-static void (*p_retro_reset)(void) = nullptr;
 static void (*p_retro_run)(void) = nullptr;
 static bool (*p_retro_load_game)(const struct retro_game_info *) = nullptr;
 static void (*p_retro_unload_game)(void) = nullptr;
@@ -48,6 +45,12 @@ static unsigned g_fbo_h = 544;
 static unsigned g_view_w = 1920;
 static unsigned g_view_h = 1080;
 
+static GLuint g_quad_prog = 0;
+static GLuint g_quad_vao = 0;
+static GLuint g_quad_vbo = 0;
+static GLint g_quad_tex_loc = -1;
+static GLint g_quad_uv_loc = -1;
+
 static std::atomic<uint32_t> g_joypad_mask{0};
 static std::atomic<int16_t> g_analog_lx{0};
 static std::atomic<int16_t> g_analog_ly{0};
@@ -58,7 +61,8 @@ static JavaVM *g_jvm = nullptr;
 static jobject g_callback_obj = nullptr;
 static jmethodID g_on_audio_mid = nullptr;
 static jshortArray g_audio_jarray = nullptr;
-static constexpr int AUDIO_BUF_SHORTS = 8192;
+static constexpr size_t AUDIO_BUF_SHORTS = 16384;
+static std::vector<int16_t> g_audio_accum;
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
     g_jvm = vm;
@@ -66,13 +70,13 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
 }
 
 static void core_log(enum retro_log_level level, const char *fmt, ...) {
-    char buf[1024];
+    if (level < RETRO_LOG_WARN) return;
+    char buf[512];
     va_list args;
     va_start(args, fmt);
     vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
-    int prio = (level == RETRO_LOG_ERROR) ? ANDROID_LOG_ERROR : ANDROID_LOG_INFO;
-    __android_log_print(prio, "PPSSPP_CORE", "%s", buf);
+    __android_log_print(ANDROID_LOG_WARN, "PPSSPP_CORE", "%s", buf);
 }
 
 static uintptr_t get_current_framebuffer(void) {
@@ -81,6 +85,65 @@ static uintptr_t get_current_framebuffer(void) {
 
 static retro_proc_address_t get_proc_address(const char *sym) {
     return (retro_proc_address_t)eglGetProcAddress(sym);
+}
+
+static GLuint compile_shader(GLenum type, const char *src) {
+    GLuint s = glCreateShader(type);
+    glShaderSource(s, 1, &src, nullptr);
+    glCompileShader(s);
+    return s;
+}
+
+static void init_quad_renderer() {
+    if (g_quad_prog) return;
+    const char *vsrc =
+        "#version 300 es\n"
+        "layout(location=0) in vec2 aPos;\n"
+        "layout(location=1) in vec2 aUv;\n"
+        "uniform vec2 uUvScale;\n"
+        "out vec2 vUv;\n"
+        "void main() {\n"
+        "  gl_Position = vec4(aPos, 0.0, 1.0);\n"
+        "  vUv = aUv * uUvScale;\n"
+        "}\n";
+    const char *fsrc =
+        "#version 300 es\n"
+        "precision mediump float;\n"
+        "in vec2 vUv;\n"
+        "uniform sampler2D uTex;\n"
+        "out vec4 fragColor;\n"
+        "void main() {\n"
+        "  fragColor = texture(uTex, vUv);\n"
+        "}\n";
+
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, vsrc);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fsrc);
+    g_quad_prog = glCreateProgram();
+    glAttachShader(g_quad_prog, vs);
+    glAttachShader(g_quad_prog, fs);
+    glLinkProgram(g_quad_prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+
+    g_quad_tex_loc = glGetUniformLocation(g_quad_prog, "uTex");
+    g_quad_uv_loc = glGetUniformLocation(g_quad_prog, "uUvScale");
+
+    const float verts[] = {
+        -1.f, -1.f, 0.f, 0.f,
+         1.f, -1.f, 1.f, 0.f,
+        -1.f,  1.f, 0.f, 1.f,
+         1.f,  1.f, 1.f, 1.f
+    };
+    glGenVertexArrays(1, &g_quad_vao);
+    glBindVertexArray(g_quad_vao);
+    glGenBuffers(1, &g_quad_vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, g_quad_vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void *)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void *)(2 * sizeof(float)));
+    glBindVertexArray(0);
 }
 
 static void ensure_fbo(unsigned w, unsigned h) {
@@ -103,6 +166,8 @@ static void ensure_fbo(unsigned w, unsigned h) {
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_fbo_tex, 0);
 
     glGenRenderbuffers(1, &g_fbo_rbo);
@@ -138,7 +203,6 @@ static bool env_cb(unsigned cmd, void *data) {
             cb->get_proc_address = get_proc_address;
             g_hw_render = *cb;
             g_hw_render_set = true;
-            LOGI("SET_HW_RENDER context_type=%d", (int)cb->context_type);
             return true;
         }
         case RETRO_ENVIRONMENT_GET_LOG_INTERFACE: {
@@ -149,19 +213,35 @@ static bool env_cb(unsigned cmd, void *data) {
         case RETRO_ENVIRONMENT_GET_VARIABLE: {
             auto *var = (struct retro_variable *)data;
             if (!var || !var->key) return false;
-            if (strcmp(var->key, "ppsspp_cpu_core") == 0) { var->value = "jit"; return true; }
-            if (strcmp(var->key, "ppsspp_internal_resolution") == 0) { var->value = "960x544"; return true; }
-            if (strcmp(var->key, "ppsspp_fast_memory") == 0) { var->value = "enabled"; return true; }
-            if (strcmp(var->key, "ppsspp_rendering_mode") == 0) { var->value = "buffered"; return true; }
-            if (strcmp(var->key, "ppsspp_texture_scaling_level") == 0) { var->value = "1"; return true; }
-            if (strcmp(var->key, "ppsspp_language") == 0) { var->value = "english"; return true; }
+            const char *k = var->key;
+            if (strcmp(k, "ppsspp_cpu_core") == 0) { var->value = "jit"; return true; }
+            if (strcmp(k, "ppsspp_internal_resolution") == 0) { var->value = "960x544"; return true; }
+            if (strcmp(k, "ppsspp_fast_memory") == 0) { var->value = "enabled"; return true; }
+            if (strcmp(k, "ppsspp_ignore_bad_memory_access") == 0) { var->value = "enabled"; return true; }
+            if (strcmp(k, "ppsspp_gpu_hardware_transform") == 0) { var->value = "enabled"; return true; }
+            if (strcmp(k, "ppsspp_vertex_cache") == 0) { var->value = "enabled"; return true; }
+            if (strcmp(k, "ppsspp_lazy_texture_caching") == 0) { var->value = "enabled"; return true; }
+            if (strcmp(k, "ppsspp_retain_changed_textures") == 0) { var->value = "enabled"; return true; }
+            if (strcmp(k, "ppsspp_block_transfer_gpu") == 0) { var->value = "enabled"; return true; }
+            if (strcmp(k, "ppsspp_spline_quality") == 0) { var->value = "low"; return true; }
+            if (strcmp(k, "ppsspp_unsafe_func_replacements") == 0) { var->value = "enabled"; return true; }
+            if (strcmp(k, "ppsspp_io_timing_method") == 0) { var->value = "Fast"; return true; }
+            if (strcmp(k, "ppsspp_separate_io_thread") == 0) { var->value = "enabled"; return true; }
+            if (strcmp(k, "ppsspp_rendering_mode") == 0) { var->value = "buffered"; return true; }
+            if (strcmp(k, "ppsspp_texture_scaling_level") == 0) { var->value = "1"; return true; }
+            if (strcmp(k, "ppsspp_texture_anisotropic_filtering") == 0) { var->value = "off"; return true; }
+            if (strcmp(k, "ppsspp_texture_deposterize") == 0) { var->value = "disabled"; return true; }
+            if (strcmp(k, "ppsspp_lower_resolution_for_effects") == 0) { var->value = "balanced"; return true; }
+            if (strcmp(k, "ppsspp_frameskip") == 0) { var->value = "0"; return true; }
+            if (strcmp(k, "ppsspp_auto_frameskip") == 0) { var->value = "disabled"; return true; }
+            if (strcmp(k, "ppsspp_language") == 0) { var->value = "english"; return true; }
             return false;
         }
         case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
             *(bool *)data = false;
             return true;
         case RETRO_ENVIRONMENT_GET_LANGUAGE:
-            *(unsigned *)data = 0; // RETRO_LANGUAGE_ENGLISH
+            *(unsigned *)data = 0;
             return true;
         case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
         case RETRO_ENVIRONMENT_SET_VARIABLES:
@@ -174,26 +254,39 @@ static bool env_cb(unsigned cmd, void *data) {
 }
 
 static void video_refresh_cb(const void *data, unsigned width, unsigned height, size_t) {
-    if (data == RETRO_HW_FRAME_BUFFER_VALID) {
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-        glBlitFramebuffer(
-            0, 0, (GLint)width, (GLint)height,
-            0, 0, (GLint)g_view_w, (GLint)g_view_h,
-            GL_COLOR_BUFFER_BIT, GL_LINEAR
-        );
+    if (data == RETRO_HW_FRAME_BUFFER_VALID && width > 0 && height > 0) {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, (GLsizei)g_view_w, (GLsizei)g_view_h);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_STENCIL_TEST);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_BLEND);
+
+        glUseProgram(g_quad_prog);
+        glBindVertexArray(g_quad_vao);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, g_fbo_tex);
+        glUniform1i(g_quad_tex_loc, 0);
+        glUniform2f(g_quad_uv_loc, (float)width / (float)g_fbo_w, (float)height / (float)g_fbo_h);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glBindVertexArray(0);
     }
 }
 
-static void audio_sample_cb(int16_t left, int16_t right) {
-    (void)left;
-    (void)right;
-}
+static void audio_sample_cb(int16_t, int16_t) {}
 
 static size_t audio_batch_cb(const int16_t *data, size_t frames) {
-    if (!g_jvm || !g_callback_obj || !g_on_audio_mid || !g_audio_jarray || frames == 0) {
-        return frames;
+    if (frames > 0 && g_audio_accum.size() + frames * 2 <= AUDIO_BUF_SHORTS) {
+        g_audio_accum.insert(g_audio_accum.end(), data, data + frames * 2);
+    }
+    return frames;
+}
+
+static void flush_audio() {
+    if (g_audio_accum.empty() || !g_jvm || !g_callback_obj || !g_on_audio_mid || !g_audio_jarray) {
+        g_audio_accum.clear();
+        return;
     }
     JNIEnv *env = nullptr;
     bool attached = false;
@@ -201,15 +294,15 @@ static size_t audio_batch_cb(const int16_t *data, size_t frames) {
         if (g_jvm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
             attached = true;
         } else {
-            return frames;
+            g_audio_accum.clear();
+            return;
         }
     }
-    size_t count = frames * 2;
-    if (count > AUDIO_BUF_SHORTS) count = AUDIO_BUF_SHORTS;
-    env->SetShortArrayRegion(g_audio_jarray, 0, (jsize)count, data);
-    env->CallVoidMethod(g_callback_obj, g_on_audio_mid, g_audio_jarray, (jint)count);
+    jsize count = (jsize)g_audio_accum.size();
+    env->SetShortArrayRegion(g_audio_jarray, 0, count, g_audio_accum.data());
+    env->CallVoidMethod(g_callback_obj, g_on_audio_mid, g_audio_jarray, count);
+    g_audio_accum.clear();
     if (attached) g_jvm->DetachCurrentThread();
-    return frames;
 }
 
 static void input_poll_cb(void) {}
@@ -220,17 +313,10 @@ static int16_t input_state_cb(unsigned port, unsigned device, unsigned index, un
         if (id >= 16) return 0;
         return (g_joypad_mask.load(std::memory_order_relaxed) & (1u << id)) ? 1 : 0;
     }
-    if (device == RETRO_DEVICE_ANALOG) {
-        if (index == RETRO_DEVICE_INDEX_ANALOG_LEFT) {
-            return (id == RETRO_DEVICE_ID_ANALOG_X)
-                ? g_analog_lx.load(std::memory_order_relaxed)
-                : g_analog_ly.load(std::memory_order_relaxed);
-        }
-        if (index == RETRO_DEVICE_INDEX_ANALOG_RIGHT) {
-            return (id == RETRO_DEVICE_ID_ANALOG_X)
-                ? g_analog_rx.load(std::memory_order_relaxed)
-                : g_analog_ry.load(std::memory_order_relaxed);
-        }
+    if (device == RETRO_DEVICE_ANALOG && index == RETRO_DEVICE_INDEX_ANALOG_LEFT) {
+        return (id == RETRO_DEVICE_ID_ANALOG_X)
+            ? g_analog_lx.load(std::memory_order_relaxed)
+            : g_analog_ly.load(std::memory_order_relaxed);
     }
     return 0;
 }
@@ -261,9 +347,6 @@ Java_com_cod_psp_MainActivity_nativeInit(
 
     p_retro_init              = (void(*)(void))dlsym(g_core_handle, "retro_init");
     p_retro_deinit            = (void(*)(void))dlsym(g_core_handle, "retro_deinit");
-    p_retro_api_version       = (unsigned(*)(void))dlsym(g_core_handle, "retro_api_version");
-    p_retro_get_system_info   = (void(*)(struct retro_system_info*))dlsym(g_core_handle, "retro_get_system_info");
-    p_retro_get_system_av_info= (void(*)(struct retro_system_av_info*))dlsym(g_core_handle, "retro_get_system_av_info");
     p_retro_set_environment   = (void(*)(retro_environment_t))dlsym(g_core_handle, "retro_set_environment");
     p_retro_set_video_refresh = (void(*)(retro_video_refresh_t))dlsym(g_core_handle, "retro_set_video_refresh");
     p_retro_set_audio_sample  = (void(*)(retro_audio_sample_t))dlsym(g_core_handle, "retro_set_audio_sample");
@@ -271,25 +354,22 @@ Java_com_cod_psp_MainActivity_nativeInit(
     p_retro_set_input_poll    = (void(*)(retro_input_poll_t))dlsym(g_core_handle, "retro_set_input_poll");
     p_retro_set_input_state   = (void(*)(retro_input_state_t))dlsym(g_core_handle, "retro_set_input_state");
     p_retro_set_controller_port_device = (void(*)(unsigned, unsigned))dlsym(g_core_handle, "retro_set_controller_port_device");
-    p_retro_reset             = (void(*)(void))dlsym(g_core_handle, "retro_reset");
     p_retro_run               = (void(*)(void))dlsym(g_core_handle, "retro_run");
     p_retro_load_game         = (bool(*)(const struct retro_game_info*))dlsym(g_core_handle, "retro_load_game");
     p_retro_unload_game       = (void(*)(void))dlsym(g_core_handle, "retro_unload_game");
 
-    if (!p_retro_init || !p_retro_run || !p_retro_load_game) {
-        LOGE("Missing core symbols");
-        return JNI_FALSE;
-    }
+    if (!p_retro_init || !p_retro_run || !p_retro_load_game) return JNI_FALSE;
 
     if (g_callback_obj) env->DeleteGlobalRef(g_callback_obj);
     g_callback_obj = env->NewGlobalRef(thiz);
     jclass cls = env->GetObjectClass(thiz);
     g_on_audio_mid = env->GetMethodID(cls, "onAudioSamples", "([SI)V");
     if (!g_audio_jarray) {
-        jshortArray arr = env->NewShortArray(AUDIO_BUF_SHORTS);
+        jshortArray arr = env->NewShortArray((jsize)AUDIO_BUF_SHORTS);
         g_audio_jarray = (jshortArray)env->NewGlobalRef(arr);
         env->DeleteLocalRef(arr);
     }
+    g_audio_accum.reserve(AUDIO_BUF_SHORTS);
 
     p_retro_set_environment(env_cb);
     p_retro_set_video_refresh(video_refresh_cb);
@@ -313,17 +393,16 @@ Java_com_cod_psp_MainActivity_nativeLoadGame(JNIEnv *env, jobject, jstring isoPa
     if (ok && p_retro_set_controller_port_device) {
         p_retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
     }
-    LOGI("retro_load_game result=%d", ok ? 1 : 0);
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL
 Java_com_cod_psp_MainActivity_nativeOnSurfaceCreated(JNIEnv *, jobject) {
+    init_quad_renderer();
     ensure_fbo(960, 544);
     if (g_hw_render_set && g_hw_render.context_reset) {
         g_hw_render.context_reset();
         g_hw_context_ready = true;
-        LOGI("HW context_reset called");
     }
 }
 
@@ -337,6 +416,7 @@ JNIEXPORT void JNICALL
 Java_com_cod_psp_MainActivity_nativeStepFrame(JNIEnv *, jobject) {
     if (p_retro_run && g_hw_context_ready) {
         p_retro_run();
+        flush_audio();
     }
 }
 

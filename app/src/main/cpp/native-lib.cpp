@@ -10,6 +10,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <time.h>
 #include "libretro.h"
 
 #define LOG_TAG "CodPspNative"
@@ -233,8 +234,8 @@ static bool env_cb(unsigned cmd, void *data) {
             if (strcmp(k, "ppsspp_texture_anisotropic_filtering") == 0) { var->value = "Off"; return true; }
             if (strcmp(k, "ppsspp_texture_deposterize") == 0) { var->value = "disabled"; return true; }
             if (strcmp(k, "ppsspp_lower_resolution_for_effects") == 0) { var->value = "Balanced"; return true; }
-            if (strcmp(k, "ppsspp_frameskip") == 0) { var->value = "Off"; return true; }
-            if (strcmp(k, "ppsspp_auto_frameskip") == 0) { var->value = "disabled"; return true; }
+            if (strcmp(k, "ppsspp_frameskip") == 0) { var->value = "1"; return true; }
+            if (strcmp(k, "ppsspp_auto_frameskip") == 0) { var->value = "enabled"; return true; }
             if (strcmp(k, "ppsspp_inflight_frames") == 0) { var->value = "Up to 2"; return true; }
             if (strcmp(k, "ppsspp_language") == 0) { var->value = "Automatic"; return true; }
             return false;
@@ -414,11 +415,29 @@ Java_com_cod_psp_MainActivity_nativeOnSurfaceChanged(JNIEnv *, jobject, jint w, 
     g_view_h = (unsigned)h;
 }
 
+static int64_t now_ns() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static int64_t g_next_frame_ns = 0;
+
 JNIEXPORT void JNICALL
 Java_com_cod_psp_MainActivity_nativeStepFrame(JNIEnv *, jobject) {
     if (p_retro_run && g_hw_context_ready) {
+        constexpr int64_t FRAME_NS = 16666667LL; // 60 FPS
+        int64_t t = now_ns();
+        if (g_next_frame_ns == 0 || (t - g_next_frame_ns) > 50000000LL) {
+            g_next_frame_ns = t;
+        } else if (t < g_next_frame_ns) {
+            int64_t diff = g_next_frame_ns - t;
+            struct timespec req = { diff / 1000000000LL, diff % 1000000000LL };
+            nanosleep(&req, nullptr);
+        }
         p_retro_run();
         flush_audio();
+        g_next_frame_ns += FRAME_NS;
     }
 }
 

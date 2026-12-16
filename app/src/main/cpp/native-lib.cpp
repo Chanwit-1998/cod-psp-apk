@@ -214,7 +214,7 @@ static bool env_cb(unsigned cmd, void *data) {
             auto *var = (struct retro_variable *)data;
             if (!var || !var->key) return false;
             const char *k = var->key;
-            if (strcmp(k, "ppsspp_cpu_core") == 0) { var->value = "jit"; return true; }
+            if (strcmp(k, "ppsspp_cpu_core") == 0) { var->value = "JIT"; return true; }
             if (strcmp(k, "ppsspp_internal_resolution") == 0) { var->value = "960x544"; return true; }
             if (strcmp(k, "ppsspp_fast_memory") == 0) { var->value = "enabled"; return true; }
             if (strcmp(k, "ppsspp_ignore_bad_memory_access") == 0) { var->value = "enabled"; return true; }
@@ -223,18 +223,20 @@ static bool env_cb(unsigned cmd, void *data) {
             if (strcmp(k, "ppsspp_lazy_texture_caching") == 0) { var->value = "enabled"; return true; }
             if (strcmp(k, "ppsspp_retain_changed_textures") == 0) { var->value = "enabled"; return true; }
             if (strcmp(k, "ppsspp_block_transfer_gpu") == 0) { var->value = "enabled"; return true; }
-            if (strcmp(k, "ppsspp_spline_quality") == 0) { var->value = "low"; return true; }
+            if (strcmp(k, "ppsspp_disable_slow_framebuffer_effects") == 0) { var->value = "enabled"; return true; }
+            if (strcmp(k, "ppsspp_spline_quality") == 0) { var->value = "Low"; return true; }
             if (strcmp(k, "ppsspp_unsafe_func_replacements") == 0) { var->value = "enabled"; return true; }
             if (strcmp(k, "ppsspp_io_timing_method") == 0) { var->value = "Fast"; return true; }
             if (strcmp(k, "ppsspp_separate_io_thread") == 0) { var->value = "enabled"; return true; }
-            if (strcmp(k, "ppsspp_rendering_mode") == 0) { var->value = "buffered"; return true; }
-            if (strcmp(k, "ppsspp_texture_scaling_level") == 0) { var->value = "1"; return true; }
-            if (strcmp(k, "ppsspp_texture_anisotropic_filtering") == 0) { var->value = "off"; return true; }
+            if (strcmp(k, "ppsspp_rendering_mode") == 0) { var->value = "Buffered"; return true; }
+            if (strcmp(k, "ppsspp_texture_scaling_level") == 0) { var->value = "Off"; return true; }
+            if (strcmp(k, "ppsspp_texture_anisotropic_filtering") == 0) { var->value = "Off"; return true; }
             if (strcmp(k, "ppsspp_texture_deposterize") == 0) { var->value = "disabled"; return true; }
-            if (strcmp(k, "ppsspp_lower_resolution_for_effects") == 0) { var->value = "balanced"; return true; }
-            if (strcmp(k, "ppsspp_frameskip") == 0) { var->value = "0"; return true; }
+            if (strcmp(k, "ppsspp_lower_resolution_for_effects") == 0) { var->value = "Balanced"; return true; }
+            if (strcmp(k, "ppsspp_frameskip") == 0) { var->value = "Off"; return true; }
             if (strcmp(k, "ppsspp_auto_frameskip") == 0) { var->value = "disabled"; return true; }
-            if (strcmp(k, "ppsspp_language") == 0) { var->value = "english"; return true; }
+            if (strcmp(k, "ppsspp_inflight_frames") == 0) { var->value = "Up to 2"; return true; }
+            if (strcmp(k, "ppsspp_language") == 0) { var->value = "Automatic"; return true; }
             return false;
         }
         case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
